@@ -1,0 +1,89 @@
+-- fixed.hypercubical — the 20.12 fixed-point numbers of engine-psx (include/player.h, src/player.c:
+-- `ONE` = 4096 = 0x1000, positions and speeds are int32 with 12 fraction bits) as words. a number
+-- is the word w32 x in 0 .. 2^32-1, read as two's complement. every operation below is the exact
+-- int32 operation the mips gcc build performs: add, sub and mul wrap mod 2^32, `>>` on a negative
+-- int32 is arithmetic (sign-filling). nothing here is approximated.
+-- mozilla public license 2.0, as the rest of engine-psx (LICENSE.txt).
+
+-- ── 1. the ring Z/2^32 and its order ───────────────────────────────────────────────
+w32 : Word → Word
+w32 x = %wand x #4294967295
+
+fx-add : Word → Word → Word
+fx-add a b = w32 (%wadd a b)
+
+fx-sub : Word → Word → Word
+fx-sub a b = w32 (%wsub (%wadd a #4294967296) (w32 b))
+
+fx-neg : Word → Word
+fx-neg x = fx-sub #0 x
+
+-- the low 32 bits of the product of the representatives are the low 32 bits of the signed product
+fx-mul : Word → Word → Word
+fx-mul a b = w32 (%wmul (w32 a) (w32 b))
+
+-- sign bit
+fx-isneg : Word → Bool
+fx-isneg x = not (%wlt (w32 x) #2147483648)
+
+-- signed order: shifting by 2^31 is an order isomorphism from int32 onto 0 .. 2^32-1
+fx-bias : Word → Word
+fx-bias x = w32 (%wadd x #2147483648)
+
+fx-lt : Word → Word → Bool
+fx-lt a b = %wlt (fx-bias a) (fx-bias b)
+
+fx-le : Word → Word → Bool
+fx-le a b = not (fx-lt b a)
+
+fx-abs : Word → Word
+fx-abs x = if fx-isneg x then fx-neg x else w32 x
+
+-- `x >> 12` on int32: logical shift, then the 12 vacated high bits filled with the sign
+-- (0xfff00000 = 4293918720)
+fx-asr12 : Word → Word
+fx-asr12 x =
+  let u = w32 x
+  in if fx-isneg u then %wor (%wshr u #12) #4293918720 else %wshr u #12
+
+-- `(a * b) >> 12`: the engine's fixed-point product (int32 product, then arithmetic shift)
+fx-mul12 : Word → Word → Word
+fx-mul12 a b = fx-asr12 (fx-mul a b)
+
+-- an int32 literal from its magnitude and sign
+fx-pos : Word → Word
+fx-pos n = w32 n
+
+fx-negl : Word → Word
+fx-negl n = fx-neg n
+
+-- ── 2. certificates of the representation ───────────────────────────────────────────
+-- -1 is 0xffffffff, ONE is 0x1000, -ONE * -ONE >> 12 is ONE
+fx-cert-minus-one : fx-negl #1 ≡ #4294967295
+fx-cert-minus-one = refl
+
+fx-cert-one-squared : fx-mul12 (fx-negl #4096) (fx-negl #4096) ≡ #4096
+fx-cert-one-squared = refl
+
+-- arithmetic shift rounds toward -∞: -1 >> 12 = -1, not 0
+fx-cert-asr-floor : fx-asr12 (fx-negl #1) ≡ fx-negl #1
+fx-cert-asr-floor = refl
+
+-- the order: -1 < 0 < 1, and 0x7fffffff < -0x80000000 is false
+fx-cert-order : andB (fx-lt (fx-negl #1) #0) (andB (fx-lt #0 #1) (not (fx-lt #2147483647 #2147483648))) ≡ true
+fx-cert-order = refl
+
+-- ── 3. sweeps: a property of every number in a window, decided by the machine ─────────────
+-- fx-all lo n p: p holds at lo, lo+1, .., lo+n-1 (int32 steps). a certificate `fx-all lo n p ≡ true`
+-- checked by refl is the exhaustive statement over that window: each of the n cases is computed.
+fx-all : Word → Word → (Word → Bool) → Bool
+fx-all lo n p = %welimP (λ v → Bool) n true (λ k h → andB (p (fx-add lo k)) h)
+
+-- fx-all-by lo n s p: p at lo, lo+s, .., lo+(n-1)s
+fx-all-by : Word → Word → Word → (Word → Bool) → Bool
+fx-all-by lo n s p = %welimP (λ v → Bool) n true (λ k h → andB (p (fx-add lo (fx-mul s k))) h)
+
+-- the sign law of the arithmetic shift over a window of 2^13 numbers around 0:
+-- asr12 x is negative exactly when x is
+fx-cert-asr-sign : fx-all (fx-negl #4096) #8192 (λ x → if fx-isneg x then fx-isneg (fx-asr12 x) else not (fx-isneg (fx-asr12 x))) ≡ true
+fx-cert-asr-sign = refl

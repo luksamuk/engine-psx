@@ -1,0 +1,24 @@
+# hyperactivity toolchain: kernel src/*.c byte-identical to avikj/hyperactivity db0ed75 (2026-12-09), built with `make build/cubical`
+# engine-psx at 81e3c9f. command, run from a scratch directory:
+$ CUBICAL_NOCACHE=1 $HX/build/cubical --read $HX/lib/core.hypercubical
+189 passed, 0 failed; 2870001 interaction steps performed; 23922 cells live; 2708 payloads live
+
+$ CUBICAL_NOCACHE=1 $HX/build/cubical --read $HX/lib/core.hypercubical engine-psx/hypercubical/physics.hypercubical engine-psx/hypercubical/linecast.hypercubical
+flat-step pad-right #0
+  = ground #192 #192 #0 false false   [470 steps, 6 cells]
+flat-step pad-left (fx-negl #40960)
+  = ground #4294926336 #4294926336 #0 false false   [504 steps, 6 cells]
+ground-step cnst-default pad-none #2897 (fx-negl #2471) #3033 #4110
+  = ground #6275 #4646 #3785 true true   [662 steps, 6 cells]
+c-chunk-pos l2 (fx-negl #1) #0
+  = #4294967295   [51 steps, 1 cells]
+c-tile-offset l2 (fx-negl #1) #0
+  = #4294967294   [64 steps, 1 cells]
+chunk-at l2 (fx-negl #1) #0
+  = none   [43 steps, 1 cells]
+chunk-at l2 #1 #1
+  = some #3   [153 steps, 2 cells]
+floor-probes #100 #20
+  = cons #120 (cons #104 nil)   [91 steps, 5 cells]
+282 passed, 0 failed; 1691711782 interaction steps performed; 41618 cells live; 2964 payloads live
+# 282 - 189 = 93: every declaration in fixed, physics and linecast checked, 0 failed. a false statement in place of any of them is a FAIL line and a nonzero failed count.
