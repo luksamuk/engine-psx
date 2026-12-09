@@ -1,0 +1,199 @@
+-- linecast.hypercubical — the chunk lookup of engine-psx's linecast (src/collision.c:198-207 at
+-- 81e3c9f) and the sensor's probe points. in the c, a sensor whose chunk column or row falls off the
+-- layer gets chunk_pos = -1, and the next line reads `tiles[chunk_pos]` anyway: tiles[-1], the
+-- uint16 two bytes before the layer's tile array. here the lookup is total: a probe off the layer is
+-- `none` before any tile is read, and that is proved for every layer, every row and every column.
+-- mozilla public license 2.0, as the rest of engine-psx (LICENSE.txt).
+import "fixed.hypercubical"
+
+-- a layer: LevelLayerData { uint8_t width, height; uint16_t *tiles } with tiles row-major
+data Layer = layer (width height : Word) (tiles : List Word)
+
+l-width : Layer → Word
+l-width (layer w h ts) = w
+
+-- ── 1. the c, clause for clause ────────────────────────────────────────────────────
+-- cx and cy are int32 (lx >> 7, ly >> 7); width and height promote to int for the comparisons
+or : Bool → Bool → Bool
+or a b = if a then true else b
+
+c-chunk-pos : Layer → Word → Word → Word
+c-chunk-pos (layer w h ts) cx cy =
+  if or (fx-isneg cx) (not (fx-lt cx w)) then fx-negl #1
+  else (if or (fx-isneg cy) (not (fx-lt cy h)) then fx-negl #1
+        else fx-add (fx-mul cy w) cx)
+
+-- the byte offset `tiles[chunk_pos]` reads from the start of the array: 2 · chunk_pos
+c-tile-offset : Layer → Word → Word → Word
+c-tile-offset l cx cy = fx-mul #2 (c-chunk-pos l cx cy)
+
+-- the c read. `before` is whatever uint16 sits in memory just before the tile array
+list-at : List Word → Word → Opt Word
+list-at nil i = none
+list-at (cons x r) i = if %weq i #0 then some x else list-at r (%wsub i #1)
+
+opt-or : Word → Opt Word → Word
+opt-or d none = d
+opt-or d (some x) = x
+
+c-read-chunk : Word → Layer → Word → Word → Word
+c-read-chunk before (layer w h ts) cx cy =
+  let p = c-chunk-pos (layer w h ts) cx cy
+  in if %weq p (fx-negl #1) then before else opt-or before (list-at ts p)
+
+-- `int16_t chunk = ...; if(chunk >= 0)`: a uint16 below 0x8000 is a chunk the sensor descends into
+chunk-live : Word → Bool
+chunk-live t = %wlt (%wand t #65535) #32768
+
+-- ── 2. the lookup, total ───────────────────────────────────────────────────────────
+in-bounds : Word → Word → Word → Word → Bool
+in-bounds w h cx cy =
+  andB (not (fx-isneg cx)) (andB (not (fx-isneg cy)) (andB (fx-lt cx w) (fx-lt cy h)))
+
+chunk-at : Layer → Word → Word → Opt Word
+chunk-at (layer w h ts) cx cy =
+  if in-bounds w h cx cy then list-at ts (fx-add (fx-mul cy w) cx) else none
+
+-- ── 3. off the layer is none: for every layer, row, column ──────────────────────────
+and-false-r : (a : Bool) → Path Bool (andB a false) false
+and-false-r a = case a return λ y → Path Bool (andB y false) false of true → refl; false → refl
+
+guard-none : (b : Bool) (x : Opt Word) → Path Bool b false → Path (Opt Word) (if b then x else none) none
+guard-none b x p = λ i → if p i then x else none
+
+transB : (a b c : Bool) → Path Bool a b → Path Bool b c → Path Bool a c
+transB a b c p q = λ i → comp (λ j → Bool) (λ j → [ i = 0 ↦ a , i = 1 ↦ q j ]) (p i)
+
+-- the four conjuncts of in-bounds, named
+nx : Word → Bool
+nx cx = not (fx-isneg cx)
+
+-- column left of the layer (cx < 0: the chunk_pos = -1 case of the first test)
+inb-left : (w h cx cy : Word) → Path Bool (fx-isneg cx) true → Path Bool (in-bounds w h cx cy) false
+inb-left w h cx cy p = λ i → andB (not (p i)) (andB (nx cy) (andB (fx-lt cx w) (fx-lt cy h)))
+
+-- row above the layer (cy < 0)
+inb-top : (w h cx cy : Word) → Path Bool (fx-isneg cy) true → Path Bool (in-bounds w h cx cy) false
+inb-top w h cx cy p =
+  transB (in-bounds w h cx cy) (andB (nx cx) false) false
+    (λ i → andB (nx cx) (andB (not (p i)) (andB (fx-lt cx w) (fx-lt cy h))))
+    (and-false-r (nx cx))
+
+-- column right of the layer (cx ≥ width)
+inb-right : (w h cx cy : Word) → Path Bool (fx-lt cx w) false → Path Bool (in-bounds w h cx cy) false
+inb-right w h cx cy p =
+  transB (in-bounds w h cx cy) (andB (nx cx) (andB (nx cy) false)) false
+    (λ i → andB (nx cx) (andB (nx cy) (andB (p i) (fx-lt cy h))))
+    (transB (andB (nx cx) (andB (nx cy) false)) (andB (nx cx) false) false
+       (λ i → andB (nx cx) (and-false-r (nx cy) i))
+       (and-false-r (nx cx)))
+
+-- row below the layer (cy ≥ height)
+inb-bottom : (w h cx cy : Word) → Path Bool (fx-lt cy h) false → Path Bool (in-bounds w h cx cy) false
+inb-bottom w h cx cy p =
+  transB (in-bounds w h cx cy) (andB (nx cx) (andB (nx cy) (andB (fx-lt cx w) false))) false
+    (λ i → andB (nx cx) (andB (nx cy) (andB (fx-lt cx w) (p i))))
+    (transB (andB (nx cx) (andB (nx cy) (andB (fx-lt cx w) false))) (andB (nx cx) (andB (nx cy) false)) false
+       (λ i → andB (nx cx) (andB (nx cy) (and-false-r (fx-lt cx w) i)))
+       (transB (andB (nx cx) (andB (nx cy) false)) (andB (nx cx) false) false
+          (λ i → andB (nx cx) (and-false-r (nx cy) i))
+          (and-false-r (nx cx))))
+
+lookup : Word → Word → Word → List Word → Opt Word
+lookup w cx cy ts = list-at ts (fx-add (fx-mul cy w) cx)
+
+off-left : (w h cx cy : Word) (ts : List Word) → Path Bool (fx-isneg cx) true → Path (Opt Word) (chunk-at (layer w h ts) cx cy) none
+off-left w h cx cy ts p = guard-none (in-bounds w h cx cy) (lookup w cx cy ts) (inb-left w h cx cy p)
+
+off-top : (w h cx cy : Word) (ts : List Word) → Path Bool (fx-isneg cy) true → Path (Opt Word) (chunk-at (layer w h ts) cx cy) none
+off-top w h cx cy ts p = guard-none (in-bounds w h cx cy) (lookup w cx cy ts) (inb-top w h cx cy p)
+
+off-right : (w h cx cy : Word) (ts : List Word) → Path Bool (fx-lt cx w) false → Path (Opt Word) (chunk-at (layer w h ts) cx cy) none
+off-right w h cx cy ts p = guard-none (in-bounds w h cx cy) (lookup w cx cy ts) (inb-right w h cx cy p)
+
+off-bottom : (w h cx cy : Word) (ts : List Word) → Path Bool (fx-lt cy h) false → Path (Opt Word) (chunk-at (layer w h ts) cx cy) none
+off-bottom w h cx cy ts p = guard-none (in-bounds w h cx cy) (lookup w cx cy ts) (inb-bottom w h cx cy p)
+
+-- the exact case of the out-of-bounds read: column -1, any row, any layer
+off-minus-one : (w h cy : Word) (ts : List Word) → Path (Opt Word) (chunk-at (layer w h ts) (fx-negl #1) cy) none
+off-minus-one w h cy ts = refl
+
+-- ── 4. what the c does there ───────────────────────────────────────────────────────
+-- a 2x2 layer, chunks 0 1 / 2 3
+l2 : Layer
+l2 = layer #2 #2 (cons #0 (cons #1 (cons #2 (cons #3 nil))))
+
+-- column -1 gives chunk_pos -1 and a read at byte offset -2
+c-pos-minus-one : c-chunk-pos l2 (fx-negl #1) #0 ≡ fx-negl #1
+c-pos-minus-one = refl
+
+c-offset-minus-two : c-tile-offset l2 (fx-negl #1) #0 ≡ #4294967294
+c-offset-minus-two = refl
+
+-- the sensor's verdict at column -1 is the word before the array: 0xffff there and the sensor sees
+-- nothing; 0x0005 there and it descends into chunk 5 of map128 and can report a collision
+c-reads-before-dead : chunk-live (c-read-chunk #65535 l2 (fx-negl #1) #0) ≡ false
+c-reads-before-dead = refl
+
+c-reads-before-live : chunk-live (c-read-chunk #5 l2 (fx-negl #1) #0) ≡ true
+c-reads-before-live = refl
+
+-- ── 5. the total lookup is the c wherever the c is defined ─────────────────────────
+-- a 5x3 layer with dead chunks (0xffff) in it; every column -3 .. 7 and every row -3 .. 5: the
+-- total lookup is some exactly where the c's chunk_pos is not -1, and then it is the c's read
+l53 : Layer
+l53 = layer #5 #3
+  (cons #0 (cons #1 (cons #65535 (cons #2 (cons #3
+  (cons #4 (cons #65535 (cons #5 (cons #6 (cons #7
+  (cons #8 (cons #9 (cons #10 (cons #65535 (cons #11 nil)))))))))))))))
+
+agrees-at : Layer → Word → Word → Bool
+agrees-at l cx cy =
+  let p = c-chunk-pos l cx cy
+  in case chunk-at l cx cy of
+       none → %weq p (fx-negl #1)
+       some t → andB (not (%weq p (fx-negl #1))) (%weq t (c-read-chunk #0 l cx cy))
+
+total-agrees-with-c : fx-all (fx-negl #3) #11 (λ cx → fx-all (fx-negl #3) #9 (λ cy → agrees-at l53 cx cy)) ≡ true
+total-agrees-with-c = refl
+
+-- ── 6. the probe points ───────────────────────────────────────────────────────────
+-- CDIR_FLOOR: the sensor starts at vy + magnitude and steps 16 back toward vy, clamped at vy,
+-- (magnitude >> 4) + 1 times (_move_point_linecast)
+floor-probes-go : Word → Word → Word → List Word
+floor-probes-go vy ly n =
+  %welimP (λ v → Word → List Word) n (λ y → nil)
+    (λ k h y → cons y (h (if fx-lt (fx-sub y #16) vy then vy else fx-sub y #16))) ly
+
+floor-probes : Word → Word → List Word
+floor-probes vy mag = floor-probes-go vy (fx-add vy mag) (%wadd (%wshr mag #4) #1)
+
+probes-16 : floor-probes #100 #16 ≡ cons #116 (cons #100 nil)
+probes-16 = refl
+
+probes-32 : floor-probes #100 #32 ≡ cons #132 (cons #116 (cons #100 nil))
+probes-32 = refl
+
+probes-20 : floor-probes #100 #20 ≡ cons #120 (cons #104 nil)
+probes-20 = refl
+
+-- every probe lies in [vy, vy + magnitude], for every uint8 magnitude, at vy = -8 (straddling 0)
+all-in : Word → Word → List Word → Bool
+all-in lo hi nil = true
+all-in lo hi (cons y r) = andB (andB (fx-le lo y) (fx-le y hi)) (all-in lo hi r)
+
+probes-in-segment : fx-all #0 #256 (λ m → all-in (fx-negl #8) (fx-add (fx-negl #8) m) (floor-probes (fx-negl #8) m)) ≡ true
+probes-in-segment = refl
+
+-- ── 7. the collision mask nibble ──────────────────────────────────────────────────
+-- `mask[hpos >> 1] >> ((1 - (hpos & 1)) << 2) & 0x0f` with mask uint8[8]: for every hpos 0..15 the
+-- byte index is below 8 and the shift is 4 or 0
+mask-in-bounds : fx-all #0 #16 (λ hp → andB (%wlt (%wshr hp #1) #8)
+                   (or (%weq (%wshl (%wsub #1 (%wand hp #1)) #2) #4) (%weq (%wshl (%wsub #1 (%wand hp #1)) #2) #0))) ≡ true
+mask-in-bounds = refl
+
+#show c-chunk-pos l2 (fx-negl #1) #0
+#show c-tile-offset l2 (fx-negl #1) #0
+#show chunk-at l2 (fx-negl #1) #0
+#show chunk-at l2 #1 #1
+#show floor-probes #100 #20
